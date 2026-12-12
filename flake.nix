@@ -16,6 +16,7 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          gbm = pkgs.libgbm or pkgs.mesa;
         in
         {
           default = pkgs.rustPlatform.buildRustPackage {
@@ -25,7 +26,7 @@
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [
-              pkgs.wayland
+              gbm
               pkgs.libglvnd
             ];
           };
@@ -36,12 +37,13 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          gbm = pkgs.libgbm or pkgs.mesa;
         in
         {
           default = pkgs.mkShell {
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [
-              pkgs.wayland
+              gbm
               pkgs.libglvnd
             ];
             packages = with pkgs; [

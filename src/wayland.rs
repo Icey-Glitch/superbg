@@ -1,9 +1,15 @@
-use crate::image_cache::{collect_paths, destroy_textures, upload_textures, GpuTexture};
-use anyhow::{anyhow, Context, Result};
-use glow::HasContext;
-use khronos_egl as egl;
+use crate::image_cache::{collect_paths, read_baked, DRM_FORMAT_XRGB8888};
+use anyhow::{Context, Result};
+use rustix::fs::{major, minor};
+use std::collections::HashMap;
+use std::fs;
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::process::Command;
 use wayland_client::protocol::{
+    wl_buffer::WlBuffer,
     wl_compositor::WlCompositor,
     wl_output::{self, WlOutput},
     wl_region::WlRegion,
@@ -11,11 +17,15 @@ use wayland_client::protocol::{
     wl_surface::WlSurface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle};
-use wayland_egl::WlEglSurface;
 use wayland_protocols::wp::{
     fractional_scale::v1::client::{
         wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
         wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+    },
+    linux_dmabuf::zv1::client::{
+        zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+        zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
+        zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
     },
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
@@ -24,167 +34,6 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
 };
 
-const VERT: &str = "attribute vec2 p;uniform vec2 s;varying vec2 u;void main(){gl_Position=vec4(p,0.,1.);u=(vec2(p.x*.5+.5,.5-p.y*.5)-.5)*s+.5;}";
-const FRAG: &str = "precision mediump float;uniform sampler2D t;varying vec2 u;void main(){gl_FragColor=texture2D(t,u);}";
-
-struct GlState {
-    gl: glow::Context,
-    program: glow::Program,
-    vbo: glow::Buffer,
-    u_scale: Option<glow::UniformLocation>,
-    textures: Vec<GpuTexture>,
-}
-
-struct Renderer {
-    egl: egl::Instance<egl::Static>,
-    display: egl::Display,
-    config: egl::Config,
-    context: egl::Context,
-    gl: Option<GlState>,
-}
-
-impl Renderer {
-    fn new(conn: &Connection) -> Result<Self> {
-        let egl = egl::Instance::new(egl::Static);
-        let display = unsafe { egl.get_display(conn.backend().display_ptr() as egl::NativeDisplayType) }
-            .ok_or_else(|| anyhow!("eglGetDisplay failed"))?;
-        egl.initialize(display).context("eglInitialize")?;
-        egl.bind_api(egl::OPENGL_ES_API).context("eglBindAPI")?;
-
-        let config = egl
-            .choose_first_config(
-                display,
-                &[
-                    egl::SURFACE_TYPE, egl::WINDOW_BIT,
-                    egl::RENDERABLE_TYPE, egl::OPENGL_ES2_BIT,
-                    egl::RED_SIZE, 8,
-                    egl::GREEN_SIZE, 8,
-                    egl::BLUE_SIZE, 8,
-                    egl::ALPHA_SIZE, 0,
-                    egl::NONE,
-                ],
-            )?
-            .ok_or_else(|| anyhow!("no EGL config"))?;
-
-        let context = egl.create_context(
-            display,
-            config,
-            None,
-            &[egl::CONTEXT_CLIENT_VERSION, 2, egl::NONE],
-        )?;
-
-        Ok(Self {
-            egl,
-            display,
-            config,
-            context,
-            gl: None,
-        })
-    }
-
-    fn ensure_gl(&mut self, paths: &[PathBuf]) -> Result<&mut GlState> {
-        if self.gl.is_none() {
-            let gl = unsafe {
-                glow::Context::from_loader_function(|s| {
-                    self.egl.get_proc_address(s).map_or(std::ptr::null(), |p| p as *const _)
-                })
-            };
-            let program = build_program(&gl)?;
-            let vbo = unsafe {
-                let verts: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
-                let bytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, 24);
-                let buf = gl.create_buffer().map_err(|e| anyhow!(e))?;
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(buf));
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
-                buf
-            };
-            let u_scale = unsafe { gl.get_uniform_location(program, "s") };
-            let textures = upload_textures(&gl, paths)?;
-            self.gl = Some(GlState { gl, program, vbo, u_scale, textures });
-        }
-        Ok(self.gl.as_mut().unwrap())
-    }
-
-    fn create_surface(&self, wl: &WlSurface, w: u32, h: u32) -> Result<(WlEglSurface, egl::Surface)> {
-        let wl_egl = WlEglSurface::new(wl.id(), w as i32, h as i32)
-            .map_err(|e| anyhow!("WlEglSurface: {e:?}"))?;
-        let egl_surf = unsafe {
-            self.egl.create_window_surface(
-                self.display,
-                self.config,
-                wl_egl.ptr() as egl::NativeWindowType,
-                None,
-            )
-        }?;
-        Ok((wl_egl, egl_surf))
-    }
-
-    fn draw(&mut self, surf: egl::Surface, pw: u32, ph: u32, idx: usize, paths: &[PathBuf]) -> Result<()> {
-        self.egl.make_current(self.display, Some(surf), Some(surf), Some(self.context))?;
-        let _ = self.egl.swap_interval(self.display, 0);
-        let state = self.ensure_gl(paths)?;
-        let Some(tex) = state.textures.get(idx) else {
-            return Ok(());
-        };
-
-        let ia = tex.width as f32 / tex.height.max(1) as f32;
-        let wa = pw as f32 / ph.max(1) as f32;
-        let (sx, sy) = if ia > wa { (wa / ia, 1.0) } else { (1.0, ia / wa) };
-
-        unsafe {
-            state.gl.viewport(0, 0, pw as i32, ph as i32);
-            state.gl.use_program(Some(state.program));
-            state.gl.uniform_2_f32(state.u_scale.as_ref(), sx, sy);
-            state.gl.bind_texture(glow::TEXTURE_2D, Some(tex.tex));
-            state.gl.bind_buffer(glow::ARRAY_BUFFER, Some(state.vbo));
-            state.gl.enable_vertex_attrib_array(0);
-            state.gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
-            state.gl.draw_arrays(glow::TRIANGLES, 0, 3);
-        }
-        self.egl.swap_buffers(self.display, surf)?;
-        Ok(())
-    }
-}
-
-impl Drop for Renderer {
-    fn drop(&mut self) {
-        if let Some(gl) = self.gl.take() {
-            destroy_textures(&gl.gl, gl.textures);
-            unsafe {
-                gl.gl.delete_buffer(gl.vbo);
-                gl.gl.delete_program(gl.program);
-            }
-        }
-        let _ = self.egl.make_current(self.display, None, None, None);
-        let _ = self.egl.destroy_context(self.display, self.context);
-        let _ = self.egl.terminate(self.display);
-    }
-}
-
-fn build_program(gl: &glow::Context) -> Result<glow::Program> {
-    unsafe {
-        let prog = gl.create_program().map_err(|e| anyhow!(e))?;
-        for (kind, src) in [(glow::VERTEX_SHADER, VERT), (glow::FRAGMENT_SHADER, FRAG)] {
-            let s = gl.create_shader(kind).map_err(|e| anyhow!(e))?;
-            gl.shader_source(s, src);
-            gl.compile_shader(s);
-            if !gl.get_shader_compile_status(s) {
-                let err = gl.get_shader_info_log(s);
-                gl.delete_shader(s);
-                return Err(anyhow!(err));
-            }
-            gl.attach_shader(prog, s);
-            gl.delete_shader(s);
-        }
-        gl.bind_attrib_location(prog, 0, "p");
-        gl.link_program(prog);
-        if !gl.get_program_link_status(prog) {
-            return Err(anyhow!(gl.get_program_info_log(prog)));
-        }
-        Ok(prog)
-    }
-}
-
 struct OutputEntry {
     name: u32,
     output: WlOutput,
@@ -192,14 +41,10 @@ struct OutputEntry {
     frac_120: Option<u32>,
     lw: u32,
     lh: u32,
-    pw: u32,
-    ph: u32,
     surface: Option<WlSurface>,
     layer_surface: Option<ZwlrLayerSurfaceV1>,
     viewport: Option<WpViewport>,
     frac_scale: Option<WpFractionalScaleV1>,
-    wl_egl: Option<WlEglSurface>,
-    egl_surface: Option<egl::Surface>,
 }
 
 impl OutputEntry {
@@ -221,41 +66,55 @@ impl OutputEntry {
 pub struct WaylandApp {
     pub dir: PathBuf,
     pub mode: String,
-    pub paths: Vec<PathBuf>,
+    pub count: usize,
     pub current_idx: usize,
 
     compositor: Option<WlCompositor>,
     layer_shell: Option<ZwlrLayerShellV1>,
     viewporter: Option<WpViewporter>,
     frac_mgr: Option<WpFractionalScaleManagerV1>,
-    renderer: Option<Renderer>,
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    dmabuf_feedback: Option<ZwpLinuxDmabufFeedbackV1>,
+    drm_node: Option<PathBuf>,
+
     outputs: Vec<OutputEntry>,
+    baked: HashMap<(u32, u32), Vec<WlBuffer>>,
+    bake_seq: u64,
 }
 
 impl WaylandApp {
     pub fn new(dir: PathBuf, mode: String, initial_idx: usize) -> Result<Self> {
-        let paths = collect_paths(&dir, &mode)?;
-        let current_idx = initial_idx % paths.len();
+        let count = collect_paths(&dir, &mode)?.len();
         Ok(Self {
             dir,
             mode,
-            paths,
-            current_idx,
+            count,
+            current_idx: initial_idx % count,
             compositor: None,
             layer_shell: None,
             viewporter: None,
             frac_mgr: None,
-            renderer: None,
+            dmabuf: None,
+            dmabuf_feedback: None,
+            drm_node: None,
             outputs: Vec::new(),
+            baked: HashMap::new(),
+            bake_seq: 0,
         })
     }
 
-    pub fn init(&mut self, conn: &Connection, qh: &QueueHandle<Self>) -> Result<()> {
-        self.renderer = Some(Renderer::new(conn)?);
+    pub fn init_feedback(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(dmabuf) = &self.dmabuf {
+            if dmabuf.version() >= 4 {
+                self.dmabuf_feedback = Some(dmabuf.get_default_feedback(qh, ()));
+            }
+        }
+    }
+
+    pub fn init_surfaces(&mut self, qh: &QueueHandle<Self>) {
         for i in 0..self.outputs.len() {
             self.ensure_surface(i, qh);
         }
-        Ok(())
     }
 
     fn ensure_surface(&mut self, idx: usize, qh: &QueueHandle<Self>) {
@@ -280,53 +139,137 @@ impl WaylandApp {
         out.layer_surface = Some(ls);
     }
 
-    fn render_output(&mut self, idx: usize, qh: &QueueHandle<Self>) -> Result<()> {
-        let Some((pw, ph)) = self.outputs[idx].phys_size() else {
+    fn bake_for_size(&mut self, w: u32, h: u32, qh: &QueueHandle<Self>) -> Result<()> {
+        if self.baked.contains_key(&(w, h)) {
+            return Ok(());
+        }
+        let Some(dmabuf) = &self.dmabuf else {
             return Ok(());
         };
-        let Some(renderer) = &mut self.renderer else {
-            return Ok(());
+
+        let drm = self.drm_node.clone().unwrap_or_else(|| PathBuf::from("/dev/dri/renderD128"));
+        self.bake_seq += 1;
+        let rt = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+        let sock_path = rt.join(format!("superbg-bake-{}-{}.sock", std::process::id(), self.bake_seq));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path)?;
+
+        let exe = std::env::current_exe()?;
+        listener.set_nonblocking(true)?;
+        let mut child = Command::new(exe)
+            .args(["bake", "--sock"])
+            .arg(&sock_path)
+            .arg("--drm")
+            .arg(&drm)
+            .arg("--dir")
+            .arg(&self.dir)
+            .args(["--mode", &self.mode, "--w", &w.to_string(), "--h", &h.to_string()])
+            .spawn()
+            .context("spawning bake worker")?;
+
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(status) = child.try_wait()? {
+                        let _ = fs::remove_file(&sock_path);
+                        anyhow::bail!("bake worker exited early with {status}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => {
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&sock_path);
+                    return Err(e.into());
+                }
+            }
         };
+        stream.set_nonblocking(false)?;
+        let baked_imgs = read_baked(&mut stream);
+        let status = child.wait()?;
+        let _ = fs::remove_file(&sock_path);
+        let baked_imgs = baked_imgs?;
+        if !status.success() {
+            anyhow::bail!("bake worker exited with {status}");
+        }
 
-        let out = &mut self.outputs[idx];
-        if out.egl_surface.is_none() {
-            let Some(wl) = &out.surface else { return Ok(()); };
-            let (wl_egl, egl_surf) = renderer.create_surface(wl, pw, ph)?;
-            out.wl_egl = Some(wl_egl);
-            out.egl_surface = Some(egl_surf);
-            out.pw = pw;
-            out.ph = ph;
-        } else if out.pw != pw || out.ph != ph {
-            if let Some(wl_egl) = &out.wl_egl {
-                wl_egl.resize(pw as i32, ph as i32, 0, 0);
+        let mut buffers = Vec::with_capacity(baked_imgs.len());
+        for img in baked_imgs {
+            let params = dmabuf.create_params(qh, ());
+            for (i, p) in img.planes.iter().enumerate() {
+                params.add(
+                    p.fd.as_fd(),
+                    i as u32,
+                    p.offset,
+                    p.stride,
+                    (img.modifier >> 32) as u32,
+                    img.modifier as u32,
+                );
             }
-            out.pw = pw;
-            out.ph = ph;
+            let buf = params.create_immed(
+                w as i32,
+                h as i32,
+                DRM_FORMAT_XRGB8888,
+                zwp_linux_buffer_params_v1::Flags::empty(),
+                qh,
+                (),
+            );
+            params.destroy();
+            buffers.push(buf);
         }
 
-        if let (Some(vp), Some(surf)) = (&out.viewport, &out.surface) {
-            vp.set_destination(out.lw as i32, out.lh as i32);
-            if let Some(comp) = &self.compositor {
-                let reg = comp.create_region(qh, ());
-                reg.add(0, 0, out.lw as i32, out.lh as i32);
-                surf.set_opaque_region(Some(&reg));
-                reg.destroy();
-            }
-        }
-
-        if let Some(surf) = out.egl_surface {
-            renderer.draw(surf, pw, ph, self.current_idx, &self.paths)?;
-        }
+        self.count = buffers.len().max(1);
+        self.current_idx %= self.count;
+        self.baked.insert((w, h), buffers);
         Ok(())
     }
 
-    pub fn set_index(&mut self, idx: usize, qh: &QueueHandle<Self>) {
-        if self.paths.is_empty() {
+    fn commit_output(&mut self, idx: usize, qh: &QueueHandle<Self>) {
+        let Some((pw, ph)) = self.outputs[idx].phys_size() else {
+            return;
+        };
+        if self.bake_for_size(pw, ph, qh).is_err() {
             return;
         }
-        self.current_idx = idx % self.paths.len();
+        let out = &self.outputs[idx];
+        let (Some(surf), Some(buf)) = (&out.surface, self.baked.get(&(pw, ph)).and_then(|v| v.get(self.current_idx))) else {
+            return;
+        };
+        if let Some(vp) = &out.viewport {
+            vp.set_destination(out.lw as i32, out.lh as i32);
+        }
+        if let Some(comp) = &self.compositor {
+            let reg = comp.create_region(qh, ());
+            reg.add(0, 0, out.lw as i32, out.lh as i32);
+            surf.set_opaque_region(Some(&reg));
+            reg.destroy();
+        }
+        surf.attach(Some(buf), 0, 0);
+        surf.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        surf.commit();
+    }
+
+    fn prune_unused_buffers(&mut self) {
+        let needed: Vec<(u32, u32)> = self.outputs.iter().filter_map(|o| o.phys_size()).collect();
+        self.baked.retain(|size, bufs| {
+            if needed.contains(size) {
+                true
+            } else {
+                for b in bufs.drain(..) {
+                    b.destroy();
+                }
+                false
+            }
+        });
+    }
+
+    pub fn set_index(&mut self, idx: usize, qh: &QueueHandle<Self>) {
+        if self.count == 0 {
+            return;
+        }
+        self.current_idx = idx % self.count;
         for i in 0..self.outputs.len() {
-            let _ = self.render_output(i, qh);
+            self.commit_output(i, qh);
         }
     }
 
@@ -334,23 +277,19 @@ impl WaylandApp {
         if self.mode == mode {
             return Ok(());
         }
-        let paths = collect_paths(&self.dir, &mode)?;
-        if let (Some(renderer), Some(first_egl)) = (
-            &mut self.renderer,
-            self.outputs.iter().find_map(|o| o.egl_surface),
-        ) {
-            renderer.egl.make_current(renderer.display, Some(first_egl), Some(first_egl), Some(renderer.context))?;
-            if let Some(gl_state) = &mut renderer.gl {
-                let new_tex = upload_textures(&gl_state.gl, &paths)?;
-                let old = std::mem::replace(&mut gl_state.textures, new_tex);
-                destroy_textures(&gl_state.gl, old);
-            }
-        }
+        let count = collect_paths(&self.dir, &mode)?.len();
         self.mode = mode;
-        self.paths = paths;
-        self.current_idx %= self.paths.len();
+        self.count = count;
+        self.current_idx %= count;
+
+        let old: Vec<_> = self.baked.drain().collect();
         for i in 0..self.outputs.len() {
-            let _ = self.render_output(i, qh);
+            self.commit_output(i, qh);
+        }
+        for (_, bufs) in old {
+            for b in bufs {
+                b.destroy();
+            }
         }
         Ok(())
     }
@@ -358,43 +297,62 @@ impl WaylandApp {
     fn destroy_output(&mut self, name: u32) {
         if let Some(pos) = self.outputs.iter().position(|o| o.name == name) {
             let out = self.outputs.remove(pos);
-            if let (Some(r), Some(s)) = (&self.renderer, out.egl_surface) {
-                let _ = r.egl.make_current(r.display, None, None, None);
-                let _ = r.egl.destroy_surface(r.display, s);
-            }
-            drop(out.wl_egl);
             if let Some(fs) = out.frac_scale { fs.destroy(); }
             if let Some(vp) = out.viewport { vp.destroy(); }
             if let Some(ls) = out.layer_surface { ls.destroy(); }
             if let Some(s) = out.surface { s.destroy(); }
             out.output.release();
+            self.prune_unused_buffers();
         }
     }
+}
+
+fn resolve_render_node(dev: u64) -> Option<PathBuf> {
+    if let Ok(entries) = fs::read_dir("/dev/dri") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("renderD")) {
+                if let Ok(meta) = fs::metadata(&p) {
+                    if meta.rdev() == dev {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    let sys = format!("/sys/dev/char/{}:{}/device/drm", major(dev), minor(dev));
+    if let Ok(entries) = fs::read_dir(sys) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("renderD") {
+                    return Some(PathBuf::from("/dev/dri").join(name));
+                }
+            }
+        }
+    }
+    None
 }
 
 delegate_noop!(WaylandApp: ignore WlCompositor);
 delegate_noop!(WaylandApp: ignore WlRegion);
 delegate_noop!(WaylandApp: ignore WlSurface);
+delegate_noop!(WaylandApp: ignore WlBuffer);
 delegate_noop!(WaylandApp: ignore ZwlrLayerShellV1);
 delegate_noop!(WaylandApp: ignore WpViewporter);
 delegate_noop!(WaylandApp: ignore WpViewport);
 delegate_noop!(WaylandApp: ignore WpFractionalScaleManagerV1);
+delegate_noop!(WaylandApp: ignore ZwpLinuxDmabufV1);
+delegate_noop!(WaylandApp: ignore ZwpLinuxBufferParamsV1);
 
 impl Dispatch<WlRegistry, ()> for WaylandApp {
-    fn event(
-        state: &mut Self,
-        reg: &WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
+    fn event(state: &mut Self, reg: &WlRegistry, event: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         match event {
             wl_registry::Event::Global { name, interface, version } => match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(6), qh, ())),
                 "zwlr_layer_shell_v1" => state.layer_shell = Some(reg.bind(name, version.min(4), qh, ())),
                 "wp_viewporter" => state.viewporter = Some(reg.bind(name, version.min(1), qh, ())),
                 "wp_fractional_scale_manager_v1" => state.frac_mgr = Some(reg.bind(name, version.min(1), qh, ())),
+                "zwp_linux_dmabuf_v1" => state.dmabuf = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_output" => {
                     let output = reg.bind(name, version.min(4), qh, name);
                     state.outputs.push(OutputEntry {
@@ -404,16 +362,12 @@ impl Dispatch<WlRegistry, ()> for WaylandApp {
                         frac_120: None,
                         lw: 0,
                         lh: 0,
-                        pw: 0,
-                        ph: 0,
                         surface: None,
                         layer_surface: None,
                         viewport: None,
                         frac_scale: None,
-                        wl_egl: None,
-                        egl_surface: None,
                     });
-                    if state.renderer.is_some() {
+                    if state.dmabuf.is_some() {
                         let i = state.outputs.len() - 1;
                         state.ensure_surface(i, qh);
                     }
@@ -432,7 +386,8 @@ impl Dispatch<WlOutput, u32> for WaylandApp {
         match event {
             wl_output::Event::Scale { factor } => state.outputs[i].scale = factor.max(1) as u32,
             wl_output::Event::Done if state.outputs[i].frac_120.is_none() => {
-                let _ = state.render_output(i, qh);
+                state.commit_output(i, qh);
+                state.prune_unused_buffers();
             }
             _ => {}
         }
@@ -444,7 +399,8 @@ impl Dispatch<WpFractionalScaleV1, u32> for WaylandApp {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             if let Some(i) = state.outputs.iter().position(|o| o.name == name) {
                 state.outputs[i].frac_120 = Some(scale.max(1));
-                let _ = state.render_output(i, qh);
+                state.commit_output(i, qh);
+                state.prune_unused_buffers();
             }
         }
     }
@@ -458,11 +414,23 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for WaylandApp {
                 if let Some(i) = state.outputs.iter().position(|o| o.name == name) {
                     state.outputs[i].lw = width;
                     state.outputs[i].lh = height;
-                    let _ = state.render_output(i, qh);
+                    state.commit_output(i, qh);
+                    state.prune_unused_buffers();
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => state.destroy_output(name),
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for WaylandApp {
+    fn event(state: &mut Self, _: &ZwpLinuxDmabufFeedbackV1, event: zwp_linux_dmabuf_feedback_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } = event {
+            if device.len() >= 8 {
+                let dev = u64::from_ne_bytes(device[..8].try_into().unwrap());
+                state.drm_node = resolve_render_node(dev);
+            }
         }
     }
 }

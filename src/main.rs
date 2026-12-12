@@ -56,12 +56,12 @@ fn handle_cmd(cmd: &str, app: &mut WaylandApp, qh: &QueueHandle<WaylandApp>, idx
     let mut parts = cmd.split_whitespace();
     match parts.next() {
         Some("next") => {
-            app.set_index((app.current_idx + 1) % app.paths.len().max(1), qh);
+            app.set_index((app.current_idx + 1) % app.count.max(1), qh);
             write_state(idx_file, &app.current_idx.to_string());
             format!("ok {}\n", app.current_idx)
         }
         Some("random") => {
-            let next = random_different(app.current_idx, app.paths.len());
+            let next = random_different(app.current_idx, app.count);
             app.set_index(next, qh);
             write_state(idx_file, &app.current_idx.to_string());
             format!("ok {}\n", app.current_idx)
@@ -106,7 +106,9 @@ fn run_daemon(dir: PathBuf, mode: String, hyprland: bool, debounce_ms: u64) -> R
     let mut app = WaylandApp::new(dir, mode, initial_idx)?;
     conn.display().get_registry(&qh, ());
     queue.roundtrip(&mut app)?;
-    app.init(&conn, &qh)?;
+    app.init_feedback(&qh);
+    queue.roundtrip(&mut app)?;
+    app.init_surfaces(&qh);
     queue.roundtrip(&mut app)?;
 
     let sock_path = socket_path();
@@ -126,7 +128,7 @@ fn run_daemon(dir: PathBuf, mode: String, hyprland: bool, debounce_ms: u64) -> R
         if let Some(t) = deadline {
             if Instant::now() >= t {
                 deadline = None;
-                let next = random_different(app.current_idx, app.paths.len());
+                let next = random_different(app.current_idx, app.count);
                 app.set_index(next, &qh);
                 write_state(&idx_file, &app.current_idx.to_string());
                 continue;
@@ -230,6 +232,15 @@ fn main() -> Result<()> {
             let hyprland = pargs.contains("--hyprland");
             let debounce_ms: u64 = pargs.opt_value_from_str("--debounce-ms")?.unwrap_or(100);
             run_daemon(dir, mode, hyprland, debounce_ms)
+        }
+        Some("bake") => {
+            let sock: PathBuf = pargs.value_from_str("--sock")?;
+            let drm: PathBuf = pargs.value_from_str("--drm")?;
+            let dir: PathBuf = pargs.value_from_str("--dir")?;
+            let mode: String = pargs.value_from_str("--mode")?;
+            let w: u32 = pargs.value_from_str("--w")?;
+            let h: u32 = pargs.value_from_str("--h")?;
+            image_cache::run_baker(&sock, &drm, &dir, &mode, w, h)
         }
         Some("next") => send_cmd("next"),
         Some("random") => send_cmd("random"),
