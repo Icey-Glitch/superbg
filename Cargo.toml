@@ -1,0 +1,22 @@
+[package]
+name = "superbg"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+glow = "0.16"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+khronos-egl = { version = "6", features = ["static"] }
+pico-args = "0.5"
+rustix = { version = "0.38", features = ["event"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
