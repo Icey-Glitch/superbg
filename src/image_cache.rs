@@ -185,8 +185,10 @@ pub fn run_baker(sock: &Path, drm: &Path, dir: &Path, mode: &str, w: u32, h: u32
 
 fn bake_all(gbm: *mut GbmDevice, paths: &[PathBuf], w: u32, h: u32) -> Result<Vec<BakedImage>> {
     let egl = egl::Instance::new(egl::Static);
-    let display = unsafe { egl.get_platform_display(EGL_PLATFORM_GBM_KHR, gbm as *mut c_void, &[]) }
-        .context("eglGetPlatformDisplay")?;
+    let display = unsafe {
+        egl.get_platform_display(EGL_PLATFORM_GBM_KHR, gbm as *mut c_void, &[egl::NONE as usize])
+    }
+    .context("eglGetPlatformDisplay")?;
     egl.initialize(display).context("eglInitialize")?;
     egl.bind_api(egl::OPENGL_ES_API).context("eglBindAPI")?;
 
